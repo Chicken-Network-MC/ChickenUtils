@@ -18,7 +18,6 @@ import net.chunksmith.skyblock.models.SkyPlayer;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.World;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.jetbrains.annotations.Nullable;
@@ -128,7 +127,6 @@ public class ChunkSmithSkyBlockHook extends AbstractPluginHook implements Protec
     }
 
     private @Nullable Island getIsland(Location loc) {
-        World world = loc == null ? null : loc.getWorld();
-        return world == null ? null : worldManager.islandOf(world).orElse(null);
+        return loc == null || !loc.isWorldLoaded() ? null : worldManager.islandOf(loc.getWorld()).orElse(null);
     }
 }
