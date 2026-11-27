@@ -91,22 +91,13 @@ public class FancyHologramsHook extends AbstractPluginHook implements HologramHo
 
     @Override
     public void update(Location location, List<String> lines) {
-        String locString = locationToString(location);
-        Hologram hologram = manager.getHologram(locString).orElse(null);
+        Hologram hologram = manager.getHologram(locationToString(location)).orElse(null);
 
         if (hologram == null) {
             create(location, lines);
-        } else {
-            TextHologramData hologramData = (TextHologramData) hologram.getData();
-            if (hologramData.getText().size() == lines.size()) {
-                lines = parseColors(lines, HologramHookType.FANCY_HOLOGRAMS);
-
-                hologramData.setText(lines);
-                hologram.queueUpdate();
-            } else {
-                remove(location);
-                create(location, lines);
-            }
+            return;
         }
+
+        ((TextHologramData) hologram.getData()).setText(parseColors(lines, HologramHookType.FANCY_HOLOGRAMS));
     }
 }
