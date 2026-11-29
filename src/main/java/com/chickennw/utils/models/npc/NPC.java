@@ -69,9 +69,8 @@ public abstract class NPC {
     public Runnable getUpdateTask() {
         return  () -> {
             //if (despawned) return;
-            if (!location.isWorldLoaded()) return;
+            if (location == null || !location.isWorldLoaded()) return;
             if (!isChunkLoaded()) return;
-            if (location == null) getLocation();
 
             World world = location.getWorld();
             seeingPlayers.values().forEach(playerUUID -> {
@@ -85,18 +84,22 @@ public abstract class NPC {
                 if (!Objects.equals(playerLocation.getWorld(), world)) despawn(player, true);
             });
 
+            Location playerLocation = new Location(null, 0, 0, 0);
             for (Player player : Bukkit.getOnlinePlayers()) {
                 if (player.getName().startsWith("Loader-")) continue; // Wild Loaders
-                if (!Objects.equals(player.getLocation().getWorld(), location.getWorld())) continue;
-                if (player.getLocation().distance(location) > 31) {
-                    if (seeingPlayers.contains(player.getUniqueId())) despawn(player, false);
+                player.getLocation(playerLocation);
+                if (!Objects.equals(playerLocation.getWorld(), world)) continue;
+
+                UUID playerUUID = player.getUniqueId();
+                if (playerLocation.distanceSquared(location) > 961) {
+                    if (seeingPlayers.containsKey(playerUUID)) despawn(player, false);
                     continue;
                 }
 
                 if (!visible) continue;
 
-                if (!seeingPlayers.contains(player.getUniqueId())) spawn(player);
-                seeingPlayers.put(player.getUniqueId(), player.getUniqueId());
+                if (!seeingPlayers.containsKey(playerUUID)) spawn(player);
+                seeingPlayers.put(playerUUID, playerUUID);
 
                 if (lookAtPlayer) lookAt(player);
             }
@@ -204,9 +207,9 @@ public abstract class NPC {
     }
 
     public void queuePacketSeeing(PacketWrapper<?> packet) {
-        Runnable runnable = () -> Bukkit.getOnlinePlayers().forEach(player -> {
-            UUID playerUUID = player.getUniqueId();
-            if (seeingPlayers.contains(playerUUID)) queuePacket(packet, player);
+        Runnable runnable = () -> seeingPlayers.keySet().forEach(playerUUID -> {
+            Player player = Bukkit.getPlayer(playerUUID);
+            if (player != null) queuePacket(packet, player);
         });
 
         NPCManager.getInstance().getExecutor().submit(runnable);
