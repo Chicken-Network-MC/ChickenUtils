@@ -1,0 +1,257 @@
+package com.chickennw.utils.database.audit;
+
+import com.chickennw.utils.database.sql.Database;
+import com.chickennw.utils.logger.LoggerFactory;
+import org.hibernate.Session;
+import org.hibernate.jdbc.Work;
+import org.slf4j.Logger;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+public class AuditLog {
+
+    private static final Pattern NAME = Pattern.compile("[a-z0-9_]{1,24}");
+    private static final int MAX_QUEUE_SIZE = 50_000;
+    private static final String COLUMNS = "created_at BIGINT NOT NULL, server VARCHAR(64), player_uuid VARCHAR(36), "
+            + "player_name VARCHAR(32), target_uuid VARCHAR(36), target_name VARCHAR(64), subject VARCHAR(128), "
+            + "amount DOUBLE, world VARCHAR(64), x DOUBLE, y DOUBLE, z DOUBLE, details ";
+    private static final String INSERT = "INSERT INTO %s (created_at, server, player_uuid, player_name, target_uuid, "
+            + "target_name, subject, amount, world, x, y, z, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+    private final Logger logger = LoggerFactory.getLogger();
+    private final LinkedBlockingQueue<AuditEntry> queue = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
+    private final Map<String, String> tables = new ConcurrentHashMap<>();
+    private final Set<String> createdTables = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean flushQueued = new AtomicBoolean();
+    private final AtomicInteger dropped = new AtomicInteger();
+    private final Database database;
+    private final String plugin;
+    private final String server;
+    private final AuditSettings settings;
+    private final ScheduledThreadPoolExecutor scheduler;
+
+    public AuditLog(Database database, String plugin, String server) {
+        this(database, plugin, server, AuditSettings.defaults());
+    }
+
+    public AuditLog(Database database, String plugin, String server, AuditSettings settings) {
+        this.database = database;
+        this.plugin = validate(plugin);
+        this.server = AuditEntry.truncate(server == null || server.isBlank() ? System.getenv().getOrDefault("HOSTNAME", "unknown") : server, 64);
+        this.settings = settings;
+
+        scheduler = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, plugin + "-audit-log");
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.DiscardPolicy());
+
+        long interval = settings.flushInterval().toMillis();
+        scheduler.scheduleWithFixedDelay(this::flush, interval, interval, TimeUnit.MILLISECONDS);
+        scheduler.scheduleWithFixedDelay(this::purge, 1, 1, TimeUnit.DAYS);
+    }
+
+    public void register(String... actions) {
+        List<String> tableNames = Arrays.stream(actions).map(this::table).toList();
+        scheduler.execute(() -> {
+            try {
+                work(connection -> {
+                    for (String table : tableNames) createTable(connection, table);
+                });
+            } catch (Exception exception) {
+                logger.warn("Failed to create audit log tables {}", tableNames, exception);
+            }
+        });
+    }
+
+    public AuditEntry log(String action) {
+        return new AuditEntry(this, table(action));
+    }
+
+    public CompletableFuture<List<AuditRecord>> query(String action, int limit, int offset) {
+        return query(action, null, null, limit, offset);
+    }
+
+    public CompletableFuture<List<AuditRecord>> query(String action, UUID playerUuid, int limit, int offset) {
+        return query(action, "player_uuid", playerUuid.toString(), limit, offset);
+    }
+
+    public CompletableFuture<List<AuditRecord>> query(String action, String playerName, int limit, int offset) {
+        return query(action, "player_name", playerName, limit, offset);
+    }
+
+    public void close() {
+        scheduler.shutdown();
+        try {
+            scheduler.awaitTermination(30, TimeUnit.SECONDS);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+        }
+        flush();
+    }
+
+    void enqueue(AuditEntry entry) {
+        offer(entry);
+        if (queue.size() >= settings.batchSize() && flushQueued.compareAndSet(false, true)) scheduler.execute(this::flush);
+    }
+
+    private void offer(AuditEntry entry) {
+        while (!queue.offer(entry)) {
+            queue.poll();
+            dropped.incrementAndGet();
+        }
+    }
+
+    private void flush() {
+        flushQueued.set(false);
+        int droppedCount = dropped.getAndSet(0);
+        if (droppedCount > 0) logger.warn("Audit log queue of {} was full, dropped {} oldest entries", plugin, droppedCount);
+
+        List<AuditEntry> entries = new ArrayList<>();
+        queue.drainTo(entries);
+        if (entries.isEmpty()) return;
+
+        try {
+            work(connection -> insert(connection, entries));
+        } catch (Exception exception) {
+            List<AuditEntry> retries = entries.stream().filter(AuditEntry::retry).toList();
+            retries.forEach(this::offer);
+            logger.warn("Failed to write {} audit log entries of {}, requeued {}", entries.size(), plugin, retries.size(), exception);
+        }
+    }
+
+    private void insert(Connection connection, List<AuditEntry> entries) throws SQLException {
+        Map<String, List<AuditEntry>> entriesByTable = entries.stream().collect(Collectors.groupingBy(AuditEntry::table));
+        for (String table : entriesByTable.keySet()) createTable(connection, table);
+
+        connection.setAutoCommit(false);
+        try {
+            for (Map.Entry<String, List<AuditEntry>> group : entriesByTable.entrySet()) {
+                try (PreparedStatement statement = connection.prepareStatement(INSERT.formatted(group.getKey()))) {
+                    for (AuditEntry entry : group.getValue()) {
+                        entry.bind(statement, server);
+                        statement.addBatch();
+                    }
+                    statement.executeBatch();
+                }
+            }
+            connection.commit();
+        } catch (Exception exception) {
+            connection.rollback();
+            throw exception;
+        } finally {
+            connection.setAutoCommit(true);
+        }
+    }
+
+    private CompletableFuture<List<AuditRecord>> query(String action, String column, String value, int limit, int offset) {
+        String table = table(action);
+        String filter = column == null ? "" : " WHERE " + column + " = ?";
+        String sql = "SELECT * FROM " + table + filter + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?";
+
+        return CompletableFuture.supplyAsync(() -> {
+            try (Session session = database.getSessionFactory().openSession()) {
+                return session.doReturningWork(connection -> {
+                    createTable(connection, table);
+                    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                        int index = 1;
+                        if (column != null) statement.setString(index++, value);
+                        statement.setInt(index++, limit);
+                        statement.setInt(index, offset);
+
+                        List<AuditRecord> records = new ArrayList<>();
+                        try (ResultSet resultSet = statement.executeQuery()) {
+                            while (resultSet.next()) records.add(AuditRecord.of(resultSet));
+                        }
+                        return records;
+                    }
+                });
+            }
+        }, database.getExecutor());
+    }
+
+    private void createTable(Connection connection, String table) throws SQLException {
+        if (createdTables.contains(table)) return;
+
+        try (Statement statement = connection.createStatement()) {
+            for (String sql : ddl(table)) statement.execute(sql);
+        }
+        createdTables.add(table);
+        purge(connection, table);
+    }
+
+    private List<String> ddl(String table) {
+        return switch (database.getDatabaseType().toLowerCase(Locale.ROOT)) {
+            case "mysql" -> List.of(("CREATE TABLE IF NOT EXISTS %s (id BIGINT AUTO_INCREMENT PRIMARY KEY, %s, "
+                    + "INDEX idx_created (created_at), INDEX idx_player_uuid (player_uuid, created_at), "
+                    + "INDEX idx_player_name (player_name, created_at)) DEFAULT CHARSET=utf8mb4").formatted(table, COLUMNS + "TEXT"));
+            case "sqlite" -> withIndexes(table, "id INTEGER PRIMARY KEY, " + COLUMNS + "TEXT");
+            default -> withIndexes(table, "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, " + COLUMNS + "LONGVARCHAR");
+        };
+    }
+
+    private List<String> withIndexes(String table, String columns) {
+        return List.of(
+                "CREATE TABLE IF NOT EXISTS %s (%s)".formatted(table, columns),
+                "CREATE INDEX IF NOT EXISTS %s_created ON %s (created_at)".formatted(table, table),
+                "CREATE INDEX IF NOT EXISTS %s_player_uuid ON %s (player_uuid, created_at)".formatted(table, table),
+                "CREATE INDEX IF NOT EXISTS %s_player_name ON %s (player_name, created_at)".formatted(table, table));
+    }
+
+    private void purge() {
+        try {
+            work(connection -> createdTables.forEach(table -> purge(connection, table)));
+        } catch (Exception exception) {
+            logger.warn("Failed to purge audit logs of {}", plugin, exception);
+        }
+    }
+
+    private void purge(Connection connection, String table) {
+        if (settings.retentionDays() <= 0) return;
+
+        long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(settings.retentionDays());
+        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM " + table + " WHERE created_at < ?")) {
+            statement.setLong(1, cutoff);
+            int deleted = statement.executeUpdate();
+            if (deleted > 0) logger.info("Purged {} audit log rows older than {} days from {}", deleted, settings.retentionDays(), table);
+        } catch (SQLException exception) {
+            logger.warn("Failed to purge {}", table, exception);
+        }
+    }
+
+    private void work(Work work) {
+        try (Session session = database.getSessionFactory().openSession()) {
+            session.doWork(work);
+        }
+    }
+
+    private String table(String action) {
+        return tables.computeIfAbsent(action, key -> "logs_" + plugin + "_" + validate(key));
+    }
+
+    private static String validate(String name) {
+        if (name == null || !NAME.matcher(name).matches()) throw new IllegalArgumentException("Invalid audit log name: " + name);
+        return name;
+    }
+}
