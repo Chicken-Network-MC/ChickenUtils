@@ -147,7 +147,7 @@ public abstract class RedisDatabase {
                                 if (!subscribedChannels.contains(channelName)) return;
 
                                 JSONObject json = new JSONObject(message);
-                                String method = json.getString("method");
+                                String method = json.optString("method");
                                 if (method.equals(CrossTeleportManager.TELEPORT_LOCATION_KEY)) {
                                     UUID uuid = UUID.fromString(json.getString("player"));
                                     String targetServer = json.getString("targetServer");
