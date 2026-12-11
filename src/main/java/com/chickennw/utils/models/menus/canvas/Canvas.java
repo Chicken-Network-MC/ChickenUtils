@@ -148,8 +148,8 @@ public final class Canvas {
                 if (placement.content() != null) {
                     root.append(Component.text(spaces).font(kit.fontKey()));
                     root.append(placement.content());
-                } else if (placement.font().equals(kit.fontKey()) && placement.click() == null) {
-                    root.append(Component.text(spaces + placement.glyphs()).font(kit.fontKey()).color(placement.color()));
+                } else if (placement.layer() != TEXT && placement.click() == null) {
+                    root.append(Component.text(spaces + placement.glyphs()).font(placement.font()).color(placement.color()));
                 } else {
                     root.append(Component.text(spaces).font(kit.fontKey()));
                     root.append(Component.text(placement.glyphs()).font(placement.font()).color(placement.color()).clickEvent(placement.click()));
@@ -267,8 +267,8 @@ public final class Canvas {
 
     private void place(int order, int layer, float x, int top, int height, float advance, IntFunction<String> glyph, TextColor color, ClickEvent click) {
         int line = singleLine ? 0 : Math.floorDiv(top, LINE);
-        int offset = top - line * LINE;
-        placements.add(new Placement(line, layer, order, x, advance, glyph.apply(offset), kit.fontKey(), color, click, top, top + height, null));
+        String glyphs = glyph.apply(top - line * LINE);
+        placements.add(new Placement(line, layer, order, x, advance, glyphs, kit.fontKey(glyphs), color, click, top, top + height, null));
     }
 
     private record Fill(int order, int x, int y, int width, int height, TextColor color, ClickEvent click, boolean line, boolean far) {

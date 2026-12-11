@@ -36,6 +36,7 @@ STYLES = {
 CHARSET = list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + [0x2022, 0x2013, 0x2014, 0x2192, 0x2190, 0x2026]
 TOGGLE = {"on": ("#b89018", "#f2cd3f", "#fff6cf", 23), "off": ("#53575b", "#545759", "#cfd1d1", 2)}
 SPACE_POWERS = range(-6, 9)
+FONT_PROVIDERS = 512
 
 jar = zipfile.ZipFile(CLIENT_JAR)
 files = {}
@@ -238,7 +239,8 @@ def text_fonts():
         for shift in SHIFTS:
             files[f"assets/{NAMESPACE}/font/text/{style}_{shift}.json"] = json.dumps({"providers": [
                 {"type": "ttf", "file": f"{NAMESPACE}:roboto-{weight.lower()}.ttf", "size": size, "oversample": float(OVERSAMPLE), "shift": [0.0, float(shift)]},
-                {"type": "reference", "id": "minecraft:default"},
+                {"type": "reference", "id": "minecraft:include/space"},
+                {"type": "reference", "id": "minecraft:include/default"},
             ]}).encode()
     return table
 
@@ -275,12 +277,19 @@ def build():
     button_sprites()
     hide_dialog_warning()
     files["assets/minecraft/shaders/core/text.fsh"] = (ROOT / "text.fsh").read_bytes()
-    files[f"assets/{NAMESPACE}/font/canvas.json"] = json.dumps({"providers": providers}, ensure_ascii=False).encode()
+    space = [provider for provider in providers if provider["type"] == "space"]
+    glyphs = sorted((provider for provider in providers if provider["type"] != "space"), key=lambda provider: provider["chars"][0])
+    glyph_fonts = []
+    for start in range(0, len(glyphs), FONT_PROVIDERS):
+        chunk = glyphs[start:start + FONT_PROVIDERS]
+        files[f"assets/{NAMESPACE}/font/canvas/{len(glyph_fonts)}.json"] = json.dumps({"providers": chunk + space}, ensure_ascii=False).encode()
+        glyph_fonts.append(ord(chunk[0]["chars"][0][0]))
+    files[f"assets/{NAMESPACE}/font/canvas.json"] = json.dumps({"providers": space}, ensure_ascii=False).encode()
 
     manifest = {
         "font": f"{NAMESPACE}:canvas", "textFont": f"{NAMESPACE}:text/", "offsets": OFFSETS, "blockOffsets": BLOCK_OFFSETS,
         "blockSizes": BLOCK_SIZES, "lineLengths": LINE_LENGTHS, "radii": RADII, "spacePowers": [min(SPACE_POWERS), max(SPACE_POWERS)],
-        "shifts": [min(SHIFTS), max(SHIFTS)], "toggle": [21, 9], "bases": bases, "icons": icon_table, "text": text,
+        "shifts": [min(SHIFTS), max(SHIFTS)], "toggle": [21, 9], "glyphFonts": glyph_fonts, "bases": bases, "icons": icon_table, "text": text,
     }
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

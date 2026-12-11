@@ -6,12 +6,13 @@ import net.kyori.adventure.key.Key;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 public record CanvasKit(String font, String textFont, int offsets, int blockOffsets, List<Integer> blockSizes,
-                        List<Integer> lineLengths, List<Integer> radii, int[] spacePowers, int[] shifts, int[] toggle,
+                        List<Integer> lineLengths, List<Integer> radii, int[] spacePowers, int[] shifts, int[] toggle, int[] glyphFonts,
                         Map<String, Integer> bases, Map<String, int[]> icons, Map<String, TextMetrics> text) {
 
     public static final float FALLBACK_ADVANCE = 6;
@@ -30,6 +31,11 @@ public record CanvasKit(String font, String textFont, int offsets, int blockOffs
 
     public Key fontKey() {
         return Key.key(font);
+    }
+
+    public Key fontKey(String glyphs) {
+        int index = Arrays.binarySearch(glyphFonts, glyphs.codePointAt(0));
+        return Key.key(font + "/" + (index >= 0 ? index : -index - 2));
     }
 
     public Key textKey(CanvasText style, int shift) {
