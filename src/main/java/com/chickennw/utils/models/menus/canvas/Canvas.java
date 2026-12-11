@@ -143,7 +143,8 @@ public final class Canvas {
             while (next < placements.size() && placements.get(next).line() <= line) {
                 Placement placement = placements.get(next++);
                 if (placement.line() < line) continue;
-                String spaces = kit.spaces(placement.x() - cursor);
+                int move = Math.round(placement.x() - cursor);
+                String spaces = kit.spaces(move);
                 if (placement.content() != null) {
                     root.append(Component.text(spaces).font(kit.fontKey()));
                     root.append(placement.content());
@@ -153,9 +154,9 @@ public final class Canvas {
                     root.append(Component.text(spaces).font(kit.fontKey()));
                     root.append(Component.text(placement.glyphs()).font(placement.font()).color(placement.color()).clickEvent(placement.click()));
                 }
-                cursor = placement.x() + placement.advance();
+                cursor += move + placement.advance();
             }
-            if (!singleLine) root.append(Component.text(kit.spaces(width - cursor)).font(kit.fontKey()));
+            if (!singleLine) root.append(Component.text(kit.spaces(Math.round(width - cursor))).font(kit.fontKey()));
         }
         return root.build();
     }
