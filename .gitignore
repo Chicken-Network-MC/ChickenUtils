@@ -154,3 +154,5 @@ dependency-reduced-pom.xml
 .env.development.local
 .env.test.local
 .env.production.local
+
+resourcepack/out/
