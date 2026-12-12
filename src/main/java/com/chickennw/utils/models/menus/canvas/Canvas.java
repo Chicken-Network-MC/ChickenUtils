@@ -158,7 +158,7 @@ public final class Canvas {
             }
             if (!singleLine) root.append(Component.text(kit.spaces(Math.round(width - cursor))).font(kit.fontKey()));
         }
-        return root.build();
+        return root.asComponent();
     }
 
     private void corners(int x, int y, int width, int height, int radius, boolean ring, TextColor color, boolean bottom) {
