@@ -45,6 +45,11 @@ public class HeadUtils {
         }
     }
 
+    @Nullable
+    public static String getCachedTexture(UUID uuid) {
+        return cachedTextures.get(uuid);
+    }
+
     public static CompletableFuture<ItemStack> getHead(UUID uuid) {
         ItemStack itemStack = HeadUtils.getHeadCache(uuid);
         if (itemStack != null) {
