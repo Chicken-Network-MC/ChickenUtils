@@ -35,6 +35,8 @@ public class AuditLog {
     private static final Pattern NAME = Pattern.compile("[a-z0-9_]{1,24}");
     private static final int MAX_QUEUE_SIZE = 50_000;
     private static final int READ_TIMEOUT_SECONDS = 6;
+    private static final int INDEX_LOCK_WAIT_SECONDS = 5;
+    private static final Set<Integer> TABLE_BEING_CREATED = Set.of(1146, 1061);
     private static final String COLUMNS = "created_at BIGINT NOT NULL, server VARCHAR(64), player_uuid VARCHAR(36), "
             + "player_name VARCHAR(32), target_uuid VARCHAR(36), target_name VARCHAR(64), subject VARCHAR(128), "
             + "amount DOUBLE, world VARCHAR(64), x DOUBLE, y DOUBLE, z DOUBLE, details ";
@@ -45,6 +47,7 @@ public class AuditLog {
     private final LinkedBlockingQueue<AuditEntry> queue = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
     private final Map<String, String> tables = new ConcurrentHashMap<>();
     private final Set<String> createdTables = ConcurrentHashMap.newKeySet();
+    private final Set<String> targetTables = ConcurrentHashMap.newKeySet();
     private final Set<String> targetIndexes = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean flushQueued = new AtomicBoolean();
     private final AtomicInteger dropped = new AtomicInteger();
@@ -76,7 +79,13 @@ public class AuditLog {
     }
 
     public void register(String... actions) {
+        register(Set.of(), actions);
+    }
+
+    public void register(Set<String> targetedActions, String... actions) {
         List<String> tableNames = Arrays.stream(actions).map(this::table).toList();
+        List<String> targetNames = targetedActions.stream().map(this::table).toList();
+        targetTables.addAll(targetNames);
         scheduler.execute(() -> {
             try {
                 work(connection -> {
@@ -86,6 +95,8 @@ public class AuditLog {
                 logger.warn("Failed to create audit log tables {}", tableNames, exception);
             }
         });
+        if (!targetNames.isEmpty() && database.getDatabaseType().equalsIgnoreCase("mysql"))
+            Thread.ofPlatform().daemon().name(plugin + "-audit-index").start(() -> indexTargets(targetNames));
     }
 
     public AuditEntry log(String action) {
@@ -273,6 +284,44 @@ public class AuditLog {
         return targetIndexes.contains(table);
     }
 
+    private void indexTargets(List<String> tableNames) {
+        try {
+            work(connection -> {
+                for (String table : tableNames) {
+                    try {
+                        indexTarget(connection, table);
+                    } catch (SQLException exception) {
+                        if (TABLE_BEING_CREATED.contains(exception.getErrorCode())) continue;
+                        logger.warn("Failed to index {}, will retry on next startup: {}", table, exception.getMessage());
+                    }
+                }
+            });
+        } catch (Exception exception) {
+            logger.warn("Failed to index audit logs of {}, will retry on next startup: {}", plugin, exception.getMessage());
+        }
+    }
+
+    private void indexTarget(Connection connection, String table) throws SQLException {
+        String lock = "(MD5(CONCAT(DATABASE(), '.%s'))".formatted(table);
+        try (Statement statement = connection.createStatement()) {
+            try (ResultSet resultSet = statement.executeQuery("SELECT GET_LOCK" + lock + ", 0)")) {
+                if (!resultSet.next() || resultSet.getInt(1) != 1) return;
+            }
+
+            try {
+                if (hasTargetIndex(connection, table)) return;
+
+                long startedAt = System.currentTimeMillis();
+                statement.execute("SET SESSION lock_wait_timeout = " + INDEX_LOCK_WAIT_SECONDS);
+                statement.execute("ALTER TABLE " + table + " ADD INDEX idx_target_uuid (target_uuid, created_at), ALGORITHM=INPLACE, LOCK=NONE");
+                logger.info("Indexed {} in {} ms", table, System.currentTimeMillis() - startedAt);
+            } finally {
+                statement.execute("SET SESSION lock_wait_timeout = DEFAULT");
+                statement.execute("DO RELEASE_LOCK" + lock + ")");
+            }
+        }
+    }
+
     private void createTable(Connection connection, String table) throws SQLException {
         if (createdTables.contains(table)) return;
 
@@ -287,20 +336,22 @@ public class AuditLog {
         return switch (database.getDatabaseType().toLowerCase(Locale.ROOT)) {
             case "mysql" -> List.of(("CREATE TABLE IF NOT EXISTS %s (id BIGINT AUTO_INCREMENT PRIMARY KEY, %s, "
                     + "INDEX idx_created (created_at), INDEX idx_player_uuid (player_uuid, created_at), "
-                    + "INDEX idx_player_name (player_name, created_at), "
-                    + "INDEX idx_target_uuid (target_uuid, created_at)) DEFAULT CHARSET=utf8mb4").formatted(table, COLUMNS + "TEXT"));
+                    + "INDEX idx_player_name (player_name, created_at)%s) DEFAULT CHARSET=utf8mb4").formatted(table, COLUMNS + "TEXT",
+                    targetTables.contains(table) ? ", INDEX idx_target_uuid (target_uuid, created_at)" : ""));
             case "sqlite" -> withIndexes(table, "id INTEGER PRIMARY KEY, " + COLUMNS + "TEXT");
             default -> withIndexes(table, "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, " + COLUMNS + "LONGVARCHAR");
         };
     }
 
     private List<String> withIndexes(String table, String columns) {
-        return List.of(
+        List<String> statements = new ArrayList<>(List.of(
                 "CREATE TABLE IF NOT EXISTS %s (%s)".formatted(table, columns),
                 "CREATE INDEX IF NOT EXISTS %s_created ON %s (created_at)".formatted(table, table),
                 "CREATE INDEX IF NOT EXISTS %s_player_uuid ON %s (player_uuid, created_at)".formatted(table, table),
-                "CREATE INDEX IF NOT EXISTS %s_player_name ON %s (player_name, created_at)".formatted(table, table),
-                "CREATE INDEX IF NOT EXISTS %s_target_uuid ON %s (target_uuid, created_at)".formatted(table, table));
+                "CREATE INDEX IF NOT EXISTS %s_player_name ON %s (player_name, created_at)".formatted(table, table)));
+        if (targetTables.contains(table))
+            statements.add("CREATE INDEX IF NOT EXISTS %s_target_uuid ON %s (target_uuid, created_at)".formatted(table, table));
+        return statements;
     }
 
     private void purge() {
