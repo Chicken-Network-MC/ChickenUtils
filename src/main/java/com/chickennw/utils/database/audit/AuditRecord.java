@@ -5,6 +5,8 @@ import com.google.gson.JsonParser;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 public record AuditRecord(long id, long createdAt, String server, UUID playerUuid, String playerName, UUID targetUuid,
@@ -17,6 +19,26 @@ public record AuditRecord(long id, long createdAt, String server, UUID playerUui
                 uuid(resultSet.getString("target_uuid")), resultSet.getString("target_name"), resultSet.getString("subject"),
                 number(resultSet, "amount"), resultSet.getString("world"), number(resultSet, "x"), number(resultSet, "y"),
                 number(resultSet, "z"), details(resultSet.getString("details")));
+    }
+
+    Map<String, Object> toMap(String action) {
+        Map<String, Object> values = new HashMap<>();
+        values.put("action", action);
+        values.put("id", id);
+        values.put("createdAt", createdAt);
+        values.put("server", server);
+        values.put("playerUuid", playerUuid);
+        values.put("playerName", playerName);
+        values.put("targetUuid", targetUuid);
+        values.put("targetName", targetName);
+        values.put("subject", subject);
+        values.put("amount", amount);
+        values.put("world", world);
+        values.put("x", x);
+        values.put("y", y);
+        values.put("z", z);
+        values.put("details", details.toString());
+        return values;
     }
 
     private static UUID uuid(String value) {

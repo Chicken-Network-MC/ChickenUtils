@@ -30,6 +30,7 @@ public abstract class Database {
 
     private final String BACKUP_FOLDER = "backup";
     protected final ExecutorService executor;
+    protected final ExecutorService historyExecutor;
     protected final Logger logger;
     protected String databaseType;
     protected SessionFactory sessionFactory;
@@ -37,6 +38,9 @@ public abstract class Database {
     public Database(JavaPlugin plugin, DatabaseConfiguration config) {
         logger = LoggerFactory.getLogger();
         int threadCount = config.getType().equalsIgnoreCase("sqlite") ? 1 : config.getThreads();
+
+        historyExecutor = Executors.newFixedThreadPool(Math.clamp(threadCount - 1, 1, 2),
+                Thread.ofPlatform().daemon().name(config.getThreadNamePrefix() + "-history-reader-", 0).factory());
 
         if (config.isEnableVirtualThreads()) {
             ThreadFactory factory = Thread.ofVirtual()
@@ -248,6 +252,7 @@ public abstract class Database {
 
     public void close() {
         try {
+            historyExecutor.shutdown();
             executor.shutdown();
             if (!executor.awaitTermination(60, TimeUnit.SECONDS)) {
                 logger.warn("Executor did not terminate in time, forcing shutdown...");

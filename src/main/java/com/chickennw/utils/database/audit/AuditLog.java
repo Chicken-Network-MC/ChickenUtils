@@ -7,6 +7,7 @@ import org.hibernate.jdbc.Work;
 import org.slf4j.Logger;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -33,6 +34,7 @@ public class AuditLog {
 
     private static final Pattern NAME = Pattern.compile("[a-z0-9_]{1,24}");
     private static final int MAX_QUEUE_SIZE = 50_000;
+    private static final int READ_TIMEOUT_SECONDS = 6;
     private static final String COLUMNS = "created_at BIGINT NOT NULL, server VARCHAR(64), player_uuid VARCHAR(36), "
             + "player_name VARCHAR(32), target_uuid VARCHAR(36), target_name VARCHAR(64), subject VARCHAR(128), "
             + "amount DOUBLE, world VARCHAR(64), x DOUBLE, y DOUBLE, z DOUBLE, details ";
@@ -43,6 +45,7 @@ public class AuditLog {
     private final LinkedBlockingQueue<AuditEntry> queue = new LinkedBlockingQueue<>(MAX_QUEUE_SIZE);
     private final Map<String, String> tables = new ConcurrentHashMap<>();
     private final Set<String> createdTables = ConcurrentHashMap.newKeySet();
+    private final Set<String> targetIndexes = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean flushQueued = new AtomicBoolean();
     private final AtomicInteger dropped = new AtomicInteger();
     private final Database database;
@@ -99,6 +102,52 @@ public class AuditLog {
 
     public CompletableFuture<List<AuditRecord>> query(String action, String playerName, int limit, int offset) {
         return query(action, "player_name", playerName, limit, offset);
+    }
+
+    CompletableFuture<List<AuditRecord>> history(String action, boolean target, UUID playerUuid, long from, long to, int limit) {
+        String table = table(action);
+        String party = target ? "target_uuid = ? AND (player_uuid IS NULL OR player_uuid <> ?)" : "player_uuid = ?";
+        String sql = "SELECT * FROM " + table + " WHERE " + party + " AND created_at BETWEEN ? AND ? ORDER BY created_at DESC, id DESC LIMIT ?";
+        return readHistory((connection, timeout) -> {
+            if (target && !hasTargetIndex(connection, table)) return List.of();
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                int index = 1;
+                statement.setString(index++, playerUuid.toString());
+                if (target) statement.setString(index++, playerUuid.toString());
+                statement.setLong(index++, from);
+                statement.setLong(index++, to);
+                statement.setInt(index, limit);
+                statement.setQueryTimeout(timeout);
+                return records(statement);
+            }
+        });
+    }
+
+    CompletableFuture<Boolean> isTargetIndexed(String action) {
+        String table = table(action);
+        return readHistory((connection, timeout) -> hasTargetIndex(connection, table));
+    }
+
+    CompletableFuture<Long> oldest(String action) {
+        String table = table(action);
+        return readHistory((connection, timeout) -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.setQueryTimeout(timeout);
+                try (ResultSet resultSet = statement.executeQuery("SELECT MIN(created_at) FROM " + table)) {
+                    resultSet.next();
+                    long oldest = resultSet.getLong(1);
+                    return resultSet.wasNull() ? null : oldest;
+                }
+            }
+        });
+    }
+
+    CompletableFuture<Void> flushNow() {
+        return CompletableFuture.runAsync(this::flush, database.getHistoryExecutor());
+    }
+
+    int retentionDays() {
+        return settings.retentionDays();
     }
 
     public void close() {
@@ -191,6 +240,39 @@ public class AuditLog {
         }, database.getExecutor());
     }
 
+    private <T> CompletableFuture<T> readHistory(HistoryWork<T> work) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(READ_TIMEOUT_SECONDS);
+        return CompletableFuture.supplyAsync(() -> {
+            int timeout = (int) TimeUnit.NANOSECONDS.toSeconds(deadline - System.nanoTime());
+            if (timeout <= 0) throw new IllegalStateException("Audit log read of " + plugin + " timed out");
+
+            try (Session session = database.getSessionFactory().openSession()) {
+                return session.doReturningWork(connection -> work.execute(connection, timeout));
+            }
+        }, database.getHistoryExecutor());
+    }
+
+    private static List<AuditRecord> records(PreparedStatement statement) throws SQLException {
+        List<AuditRecord> records = new ArrayList<>();
+        try (ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) records.add(AuditRecord.of(resultSet));
+        }
+        return records;
+    }
+
+    private boolean hasTargetIndex(Connection connection, String table) throws SQLException {
+        if (targetIndexes.contains(table)) return true;
+
+        DatabaseMetaData metadata = connection.getMetaData();
+        String name = metadata.storesUpperCaseIdentifiers() ? table.toUpperCase(Locale.ROOT) : table;
+        try (ResultSet columns = metadata.getIndexInfo(connection.getCatalog(), null, name, false, true)) {
+            while (columns.next())
+                if (columns.getInt("ORDINAL_POSITION") == 1 && "target_uuid".equalsIgnoreCase(columns.getString("COLUMN_NAME")))
+                    targetIndexes.add(table);
+        }
+        return targetIndexes.contains(table);
+    }
+
     private void createTable(Connection connection, String table) throws SQLException {
         if (createdTables.contains(table)) return;
 
@@ -205,7 +287,8 @@ public class AuditLog {
         return switch (database.getDatabaseType().toLowerCase(Locale.ROOT)) {
             case "mysql" -> List.of(("CREATE TABLE IF NOT EXISTS %s (id BIGINT AUTO_INCREMENT PRIMARY KEY, %s, "
                     + "INDEX idx_created (created_at), INDEX idx_player_uuid (player_uuid, created_at), "
-                    + "INDEX idx_player_name (player_name, created_at)) DEFAULT CHARSET=utf8mb4").formatted(table, COLUMNS + "TEXT"));
+                    + "INDEX idx_player_name (player_name, created_at), "
+                    + "INDEX idx_target_uuid (target_uuid, created_at)) DEFAULT CHARSET=utf8mb4").formatted(table, COLUMNS + "TEXT"));
             case "sqlite" -> withIndexes(table, "id INTEGER PRIMARY KEY, " + COLUMNS + "TEXT");
             default -> withIndexes(table, "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, " + COLUMNS + "LONGVARCHAR");
         };
@@ -216,7 +299,8 @@ public class AuditLog {
                 "CREATE TABLE IF NOT EXISTS %s (%s)".formatted(table, columns),
                 "CREATE INDEX IF NOT EXISTS %s_created ON %s (created_at)".formatted(table, table),
                 "CREATE INDEX IF NOT EXISTS %s_player_uuid ON %s (player_uuid, created_at)".formatted(table, table),
-                "CREATE INDEX IF NOT EXISTS %s_player_name ON %s (player_name, created_at)".formatted(table, table));
+                "CREATE INDEX IF NOT EXISTS %s_player_name ON %s (player_name, created_at)".formatted(table, table),
+                "CREATE INDEX IF NOT EXISTS %s_target_uuid ON %s (target_uuid, created_at)".formatted(table, table));
     }
 
     private void purge() {
@@ -253,5 +337,10 @@ public class AuditLog {
     private static String validate(String name) {
         if (name == null || !NAME.matcher(name).matches()) throw new IllegalArgumentException("Invalid audit log name: " + name);
         return name;
+    }
+
+    private interface HistoryWork<T> {
+
+        T execute(Connection connection, int timeoutSeconds) throws SQLException;
     }
 }
